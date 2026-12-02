@@ -2,6 +2,15 @@
 
 # Constants
 LAST_LOADED_CONFIG_FILE=~/.envyman_last_loaded_config
+# Per-user state file sourced by .bashrc. Lives in a private directory
+# (runtime dir when available, so it resets on logout like /tmp did)
+# instead of world-writable /tmp, where another user could plant it.
+STATE_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}/envyman"
+STATE_FILE="$STATE_DIR/active.sh"
+
+ensure_state_dir() {
+    mkdir -p -m 700 "$STATE_DIR"
+}
 
 # Function to retrieve the root path from ~/.envyman_root_path file
 get_root_path() {
@@ -76,12 +85,12 @@ start_configuration() {
 
     if [ -f "${full_path}" ]; then
 
-        local temp_env_file="/tmp/envyman"
+        ensure_state_dir
 
-        echo "#!/bin/bash" > "$temp_env_file"
-        echo ". \"$full_path\"" >> "$temp_env_file"
+        echo "#!/bin/bash" > "$STATE_FILE"
+        echo ". \"$full_path\"" >> "$STATE_FILE"
 
-        . "$temp_env_file"
+        . "$STATE_FILE"
 
         echo "$full_path" > "$LAST_LOADED_CONFIG_FILE"
         echo "$@" >> "$LAST_LOADED_CONFIG_FILE"
@@ -95,7 +104,7 @@ start_configuration() {
 # Function to stop using the environment variable configuration
 stop_configuration() {
     # Get the path of the currently sourced configuration file
-    local current_config_file=$(grep -oP '(?<=. ").*(?=")' /tmp/envyman)
+    local current_config_file=$(grep -oP '(?<=. ").*(?=")' "$STATE_FILE" 2>/dev/null)
 
     # Check if the configuration file exists
     if [[ -f "$current_config_file" ]]; then
@@ -113,8 +122,8 @@ stop_configuration() {
         echo "No active configuration file found"
     fi
 
-    local temp_env_file="/tmp/envyman"
-    echo "# no active connection" > "$temp_env_file"
+    ensure_state_dir
+    echo "# no active connection" > "$STATE_FILE"
 
     rm -f "$LAST_LOADED_CONFIG_FILE"
 }
@@ -213,14 +222,17 @@ install_envyman() {
     # Make the Envyman script executable
     chmod +x "$HOME/.local/bin/envyman"
 
-    # Init /tmp/envyman
-    touch "/tmp/envyman"
+    # Init the state file
+    ensure_state_dir
+    touch "$STATE_FILE"
 
-    # add source envyman and alias to bashrc
-    echo "exec &>/dev/null" >> "$HOME/.bashrc"
-    echo ". \"/tmp/envyman\"" >> "$HOME/.bashrc"
-    echo "exec &>/dev/tty" >> "$HOME/.bashrc"
-    echo "alias EM=\"\. /tmp/envyman\"" >> "$HOME/.bashrc" # add alias to /tmp/envyman for easier sourcing
+    # add source envyman and alias to bashrc. The source line only runs the
+    # file when it is owned by the current user and not group/world-writable.
+    cat >> "$HOME/.bashrc" <<'EOF'
+_envyman_state="${XDG_RUNTIME_DIR:-$HOME/.cache}/envyman/active.sh"
+[ -O "$_envyman_state" ] && [ -z "$(find "$_envyman_state" -perm /022)" ] && . "$_envyman_state" &>/dev/null
+alias EM='. "$_envyman_state"'
+EOF
 
     echo "Envyman installed successfully!"
 }
@@ -238,7 +250,9 @@ uninstall_envyman() {
     rm "$HOME/.local/bin/envyman"
 
     # Remove envyman from .bashrc
-    sed -i '/^exec &>\/dev\/null$/d;/^\. "\/tmp\/envyman"$/d;/^exec &>\/dev\/tty$/d;/^alias EM="\. \/tmp\/envyman"$/d' "$HOME/.bashrc"
+    # (also removes the lines written by older versions that used /tmp)
+    sed -i '/^exec &>\/dev\/null$/d;/^\. "\/tmp\/envyman"$/d;/^exec &>\/dev\/tty$/d;/^alias EM="\. \/tmp\/envyman"$/d;/^_envyman_state=/d;/^\[ -O "\$_envyman_state" \]/d;/^alias EM=.*_envyman_state/d' "$HOME/.bashrc"
+    rm -rf "$STATE_DIR"
 
     # Prompt to remove configurations
     read -p "Remove configurations (y/n): " remove_configs
